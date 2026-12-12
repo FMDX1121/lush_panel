@@ -38,13 +38,28 @@ trap _exit_handler EXIT
 mkdir -p "$TEMP_DIR"
 
 # ============================================
-# 下载工具
+# 辅助函数
 # ============================================
+_have() { command -v "$1" >/dev/null 2>&1; }
+
+_install_hint() {
+    local pkg="$1"
+    echo ""
+    echo "请根据你的发行版安装："
+    echo "  Debian/Ubuntu:  sudo apt install $pkg"
+    echo "  Alpine:         sudo apk add $pkg"
+    echo "  Arch:           sudo pacman -S $pkg"
+    echo "  CentOS/RHEL:    sudo yum install $pkg"
+    echo "  Fedora:         sudo dnf install $pkg"
+    echo ""
+}
+
+# 下载
 _download() {
     local url="$1" out="$2"
-    if command -v curl >/dev/null 2>&1; then
+    if _have curl; then
         curl -fL --retry 2 --connect-timeout 15 --max-time 600 "$url" -o "$out" 2>/dev/null
-    elif command -v wget >/dev/null 2>&1; then
+    elif _have wget; then
         wget -q --timeout=15 --tries=2 -O "$out" "$url"
     else
         return 1
@@ -52,24 +67,104 @@ _download() {
 }
 
 _fetch_text() {
-    if command -v curl >/dev/null 2>&1; then
+    if _have curl; then
         curl -fsSL --connect-timeout 15 --max-time 60 "$1" 2>/dev/null
-    elif command -v wget >/dev/null 2>&1; then
+    elif _have wget; then
         wget -q --timeout=15 -O - "$1"
     else
         return 1
     fi
 }
 
+# 解压（unzip 或 python zipfile）
+_extract_zip() {
+    local zip="$1" dest="$2"
+    if _have unzip; then
+        unzip -o "$zip" -d "$dest" >/dev/null
+    elif [ -n "${PYTHON_BIN:-}" ] && "$PYTHON_BIN" -c 'import zipfile' >/dev/null 2>&1; then
+        "$PYTHON_BIN" -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$zip" "$dest"
+    else
+        return 1
+    fi
+}
+
+# 列出 zip 内容（用于检查有无某文件）
+_zip_list() {
+    local zip="$1"
+    if _have unzip; then
+        unzip -l "$zip" 2>/dev/null
+    elif [ -n "${PYTHON_BIN:-}" ] && "$PYTHON_BIN" -c 'import zipfile' >/dev/null 2>&1; then
+        "$PYTHON_BIN" -c "import zipfile,sys; print('\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))" "$zip"
+    else
+        return 1
+    fi
+}
+
 # ============================================
-# 1. 欢迎
+# 欢迎
 # ============================================
 hr
-echo -e "${BOLD}欢迎使用繁茂面板(Lush Panel)！该项目是一个集成了社区平台的一站式Minecraft服务器管理工具，它具有丰富的功能和强大的可拓展性，将为您的服务器管理以及玩家社区建设带来极大的便利。${NC}"
+echo -e "${BOLD}欢迎使用繁茂面板安装程序${NC}"
 hr
 
 # ============================================
-# 2. EULA
+# 预检：基础工具
+# ============================================
+info "检查基础依赖..."
+
+# 1) 下载工具
+while ! _have curl && ! _have wget; do
+    err "未检测到 curl 或 wget（下载安装包所必需）"
+    _install_hint "curl"
+    read -r -p "安装完成后输入 r 重新检测，或 q 退出安装：" _ans
+    case "$_ans" in
+        r|R) ;;
+        *) err "用户退出"; exit 1 ;;
+    esac
+done
+ok "下载工具：$( _have curl && echo curl || echo wget )"
+
+# 2) 解压工具
+_EXTRACT_OK=0
+if _have unzip; then
+    ok "解压工具：unzip"
+    _EXTRACT_OK=1
+elif _have python3 || _have python; then
+    warn "unzip 未安装，将使用 Python zipfile 模块兜底"
+    _EXTRACT_OK=1
+else
+    err "unzip 未安装，且无 Python 可用"
+    _install_hint "unzip"
+    read -r -p "安装完成后输入 r 重新检测，或 q 退出：" _ans
+    case "$_ans" in
+        r|R)
+            if _have unzip || _have python3 || _have python; then
+                ok "解压工具：$( _have unzip && echo unzip || echo python )"
+                _EXTRACT_OK=1
+            else
+                err "依赖仍缺失"; exit 1
+            fi
+            ;;
+        *) exit 1 ;;
+    esac
+fi
+
+# 3) 校验工具（可选）
+_HAS_SHA256=0
+if _have sha256sum; then
+    _HAS_SHA256=1
+    ok "校验工具：sha256sum"
+elif _have shasum; then
+    _HAS_SHA256=2
+    ok "校验工具：shasum"
+else
+    warn "无 sha256sum/shasum，将跳过完整性校验"
+fi
+
+echo ""
+
+# ============================================
+# EULA
 # ============================================
 EULA_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/EULA.txt"
 EULA_TEXT="$(_fetch_text "$EULA_URL" || true)"
@@ -92,7 +187,7 @@ esac
 echo ""
 
 # ============================================
-# 3. 根目录
+# 根目录
 # ============================================
 DEFAULT_DIR="$HOME/Lushpanel"
 read -r -p "请输入面板根目录 [默认: $DEFAULT_DIR] " _install_dir
@@ -104,9 +199,9 @@ ok "面板根目录：$INSTALL_DIR"
 echo ""
 
 # ============================================
-# 4. 环境检测
+# 环境检测
 # ============================================
-info "正在检测系统环境..."
+info "检测系统环境..."
 
 UNAME_ARCH="$(uname -m)"
 case "$UNAME_ARCH" in
@@ -116,8 +211,7 @@ case "$UNAME_ARCH" in
 esac
 info "架构：$ARCH"
 
-KERNEL="$(uname -r)"
-info "内核：$KERNEL"
+info "内核：$(uname -r)"
 
 LIBC="unknown"; LIBC_VER=""
 if ls /lib/ld-musl-* >/dev/null 2>&1; then
@@ -128,72 +222,99 @@ elif ldd --version 2>&1 | head -1 | grep -qi "glibc\|GNU libc\|GNU C Library"; t
 elif [ -e /lib/x86_64-linux-gnu/libc.so.6 ] || [ -e /lib64/libc.so.6 ] \
      || [ -e /lib/aarch64-linux-gnu/libc.so.6 ]; then
     LIBC="gnu"
-else
-    warn "无法识别 libc"
 fi
 info "libc：$LIBC ${LIBC_VER:+（$LIBC_VER）}"
 
 PYTHON_BIN=""
-if command -v python3 >/dev/null 2>&1; then
+if _have python3; then
     PYTHON_BIN="$(command -v python3)"
-    info "Python：$PYTHON_BIN（$("$PYTHON_BIN" --version 2>&1)）"
-elif command -v python >/dev/null 2>&1; then
+elif _have python; then
     PYTHON_BIN="$(command -v python)"
-    info "Python：$PYTHON_BIN（$("$PYTHON_BIN" --version 2>&1)）"
 fi
 
 PY_TAG=""
 if [ -n "$PYTHON_BIN" ]; then
+    info "Python：$PYTHON_BIN（$("$PYTHON_BIN" --version 2>&1)）"
     PY_TAG="$("$PYTHON_BIN" -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")' 2>/dev/null || echo "")"
     [ -n "$PY_TAG" ] && info "Python 标签：$PY_TAG"
 fi
 
+# 架构/libc 兜底
 if [ "$LIBC" != "gnu" ] && [ "$LIBC" != "musl" ]; then
-    warn "当前 libc（$LIBC）不在支持范围内。"
-    warn "将解压 requirements.txt 供你自行编译。"
-    if [ -n "$PYTHON_BIN" ]; then
-        "$PYTHON_BIN" -m pip download --only-binary=:all: \
-            --python-version "${PY_TAG#cp}" --platform any \
-            -d "$INSTALL_DIR/wheels" -r <(echo "") 2>/dev/null || true
-    fi
-    echo "请手动在 $INSTALL_DIR 创建 requirements.txt 并编译依赖。"
+    warn "当前 libc（$LIBC）不在支持范围内"
+    warn "请自行编译依赖。"
     _INSTALL_SUCCESS=1
     exit 0
 fi
-
 if [ "$ARCH" != "x86_64" ] && [ "$ARCH" != "aarch64" ]; then
-    warn "当前架构（$ARCH）不在支持范围内。"
-    warn "将解压 requirements.txt 供你自行编译。"
+    warn "当前架构（$ARCH）不在支持范围内"
+    warn "请自行编译依赖。"
     _INSTALL_SUCCESS=1
     exit 0
 fi
 
+# 无 Python → 询问
 if [ -z "$PYTHON_BIN" ]; then
-    warn "未检测到 Python3。"
+    warn "未检测到 Python3"
     read -r -p "请输入 Python3 可执行文件路径（留空则跳过依赖安装）: " _py_input
     if [ -n "$_py_input" ] && [ -x "$_py_input" ]; then
         PYTHON_BIN="$_py_input"
         PY_TAG="$("$PYTHON_BIN" -c 'import sys; print(f"cp{sys.version_info.major}{sys.version_info.minor}")' 2>/dev/null || echo "")"
         ok "使用用户指定的 Python：$PYTHON_BIN（$PY_TAG）"
     else
-        warn "未提供 Python 路径，跳过自动安装依赖。"
-        PYTHON_BIN=""
-        PY_TAG=""
+        warn "未提供 Python，将跳过依赖安装"
     fi
 fi
 echo ""
 
 # ============================================
-# 5. 拉 release 列表 & 版本选择
+# venv 能力检测
+# ============================================
+VENV_AVAILABLE=0
+if [ -n "$PYTHON_BIN" ]; then
+    while true; do
+        if "$PYTHON_BIN" -c 'import venv, ensurepip' >/dev/null 2>&1; then
+            VENV_AVAILABLE=1
+            ok "Python 虚拟环境能力可用"
+            break
+        fi
+
+        warn "Python 虚拟环境不可用（缺少 venv 或 ensurepip）"
+        PY_VER_SHORT="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "3")"
+        echo ""
+        echo "请根据你的发行版安装对应包："
+        echo "  Debian/Ubuntu:  apt install python${PY_VER_SHORT}-venv"
+        echo "  Alpine:         apk add python3 py3-pip"
+        echo "  Arch:           pacman -S python"
+        echo "  CentOS/RHEL:    yum install python3"
+        echo "  Fedora:         dnf install python3"
+        echo ""
+        echo "如果发行版无此包，可尝试："
+        echo "  $PYTHON_BIN -m ensurepip --upgrade"
+        echo ""
+        read -r -p "安装完成后输入 r 重新检测，或 s 跳过依赖安装（仅安装面板）：" _ans
+        case "$_ans" in
+            r|R) continue ;;
+            s|S)
+                warn "跳过依赖安装。面板会正常安装，但你需要自己准备 Python 依赖。"
+                VENV_AVAILABLE=0
+                break
+                ;;
+            *) exit 1 ;;
+        esac
+    done
+fi
+echo ""
+
+# ============================================
+# Release 列表
 # ============================================
 info "获取可用版本..."
 RELEASES_JSON="$(_fetch_text "${API_BASE}/releases?per_page=20" || true)"
 
-TAG=""
-BASE_URL=""
+TAG=""; BASE_URL=""
 
 if [ -n "$RELEASES_JSON" ] && [ -n "$PYTHON_BIN" ]; then
-    # 用 Python 解析 tag 列表
     TAGS="$("$PYTHON_BIN" -c '
 import json, sys
 try:
@@ -207,7 +328,7 @@ except Exception:
 ' <<< "$RELEASES_JSON" 2>/dev/null || true)"
 
     if [ -z "$TAGS" ]; then
-        warn "无法从 GitHub API 获取 release，使用 latest 直连"
+        warn "无法获取 release 列表，使用 latest 直连"
     else
         TAG_COUNT=$(echo "$TAGS" | grep -c .)
         if [ "$TAG_COUNT" -eq 1 ]; then
@@ -245,7 +366,7 @@ fi
 echo ""
 
 # ============================================
-# 6. 下载面板本体
+# 下载 panel.zip
 # ============================================
 PANEL_ZIP="$TEMP_DIR/panel.zip"
 info "下载 panel.zip（$TAG）..."
@@ -255,200 +376,183 @@ if ! _download "$BASE_URL/panel.zip" "$PANEL_ZIP"; then
 fi
 ok "panel.zip 下载完成（$(du -h "$PANEL_ZIP" | cut -f1)）"
 
-# 可选 checksums
-if _download "$BASE_URL/checksums.txt" "$TEMP_DIR/checksums.txt" 2>/dev/null \
-        && [ -s "$TEMP_DIR/checksums.txt" ]; then
-    if ( cd "$TEMP_DIR" && sha256sum -c --ignore-missing checksums.txt >/dev/null 2>&1 ); then
-        ok "完整性校验通过"
-    else
-        warn "完整性校验失败（继续安装，请留意）"
+# checksums（有就校验）
+if [ "$_HAS_SHA256" != "0" ]; then
+    if _download "$BASE_URL/checksums.txt" "$TEMP_DIR/checksums.txt" 2>/dev/null \
+            && [ -s "$TEMP_DIR/checksums.txt" ]; then
+        _sha_ok=0
+        if [ "$_HAS_SHA256" = "1" ]; then
+            ( cd "$TEMP_DIR" && sha256sum -c --ignore-missing checksums.txt >/dev/null 2>&1 ) && _sha_ok=1
+        else
+            ( cd "$TEMP_DIR" && shasum -a 256 -c --ignore-missing checksums.txt >/dev/null 2>&1 ) && _sha_ok=1
+        fi
+        if [ "$_sha_ok" = "1" ]; then
+            ok "完整性校验通过"
+        else
+            warn "完整性校验失败（继续安装，请留意）"
+        fi
     fi
 fi
 
 # ============================================
-# 7. 准备 requirements（依赖安装方案选择）
+# 依赖安装
 # ============================================
-DEPS_READY=0        # 1 = 依赖已装好
-SKIP_DEPS=0         # 1 = 用户选择跳过
-REQ_TXT_LOCAL=""    # 本地 requirements.txt 路径
+DEPS_READY=0
 
-if [ -z "$PYTHON_BIN" ]; then
-    warn "无 Python，跳过全部依赖安装"
-    SKIP_DEPS=1
-fi
-
-if [ "$SKIP_DEPS" = "0" ]; then
-    # ---------- 方案 A：尝试离线依赖包 ----------
+if [ "$VENV_AVAILABLE" != "1" ]; then
+    warn "跳过依赖安装（venv 不可用）"
+    if [ -n "$PYTHON_BIN" ]; then
+        warn "面板安装后请手动安装依赖，参考：$INSTALL_DIR/requirements.txt"
+    fi
+else
+    # 尝试离线依赖包
     OFFLINE_ATTEMPTED=0
+    OFFLINE_ZIP=""
+    WHEELS_DIR="$TEMP_DIR/wheels"
+    REQ_TXT_LOCAL=""
+
     if [ -n "$PY_TAG" ]; then
         OFFLINE_ASSET="requirements-${PY_TAG}-${ARCH}-${LIBC}.zip"
         OFFLINE_ZIP="$TEMP_DIR/$OFFLINE_ASSET"
-
         info "检查离线依赖包：$OFFLINE_ASSET"
+
         if _download "$BASE_URL/$OFFLINE_ASSET" "$OFFLINE_ZIP"; then
             OFFLINE_ATTEMPTED=1
             ok "离线依赖包下载完成（$(du -h "$OFFLINE_ZIP" | cut -f1)）"
 
-            # 校验（如果 checksums 里有）
-            if [ -s "$TEMP_DIR/checksums.txt" ]; then
-                if ( cd "$TEMP_DIR" && sha256sum -c --ignore-missing checksums.txt >/dev/null 2>&1 ); then
-                    : # 通过
+            # 校验
+            if [ "$_HAS_SHA256" != "0" ] && [ -s "$TEMP_DIR/checksums.txt" ]; then
+                _sha_ok=0
+                if [ "$_HAS_SHA256" = "1" ]; then
+                    ( cd "$TEMP_DIR" && sha256sum -c --ignore-missing checksums.txt >/dev/null 2>&1 ) && _sha_ok=1
                 else
-                    warn "离线依赖包校验失败，将改用 pip 在线安装"
-                    OFFLINE_ATTEMPTED=0
+                    ( cd "$TEMP_DIR" && shasum -a 256 -c --ignore-missing checksums.txt >/dev/null 2>&1 ) && _sha_ok=1
                 fi
+                [ "$_sha_ok" != "1" ] && { warn "离线依赖包校验失败，改用 pip"; OFFLINE_ATTEMPTED=0; }
             fi
 
             if [ "$OFFLINE_ATTEMPTED" = "1" ]; then
-                WHEELS_DIR="$TEMP_DIR/wheels"
                 mkdir -p "$WHEELS_DIR"
-                unzip -o "$OFFLINE_ZIP" -d "$WHEELS_DIR" >/dev/null
-                find "$WHEELS_DIR" -mindepth 2 -name "*.whl" -exec mv -t "$WHEELS_DIR" {} + 2>/dev/null || true
-
-                if [ -f "$WHEELS_DIR/requirements.txt" ]; then
-                    REQ_TXT_LOCAL="$WHEELS_DIR/requirements.txt"
-                else
-                    warn "离线包内无 requirements.txt，改用 pip 在线安装"
+                if ! _extract_zip "$OFFLINE_ZIP" "$WHEELS_DIR"; then
+                    warn "离线包解压失败"
                     OFFLINE_ATTEMPTED=0
+                else
+                    find "$WHEELS_DIR" -mindepth 2 -name "*.whl" -exec mv -t "$WHEELS_DIR" {} + 2>/dev/null || true
+                    if [ -f "$WHEELS_DIR/requirements.txt" ]; then
+                        REQ_TXT_LOCAL="$WHEELS_DIR/requirements.txt"
+                    else
+                        warn "离线包内无 requirements.txt"
+                        OFFLINE_ATTEMPTED=0
+                    fi
                 fi
             fi
         else
-            info "该版本无 ${PY_TAG} 的离线依赖包，将使用 pip 在线安装"
+            info "未找到 ${PY_TAG} 离线依赖包，使用 pip 在线安装"
         fi
     fi
 
-    # ---------- 确认是否安装依赖 ----------
-    if [ "$OFFLINE_ATTEMPTED" = "1" ]; then
-        hr
-        echo -e "${BOLD}离线依赖清单：${NC}"
-        hr
-        cat "$REQ_TXT_LOCAL"
-        hr
-        read -r -p "是否安装以上依赖？[Y/n] " _dep_ans
-    else
-        # 走 pip 路径：先拿 requirements.txt
-        # 从 panel.zip 里取（panel.zip 里有 requirements.txt 吗？没有的话用 pip 自取）
-        # 这里简化：panel.zip 里如果带了 requirements.txt 就用，否则提示
-        if unzip -l "$PANEL_ZIP" 2>/dev/null | grep -q "requirements.txt"; then
-            unzip -o "$PANEL_ZIP" "requirements.txt" -d "$TEMP_DIR" >/dev/null 2>&1
-            REQ_TXT_LOCAL="$TEMP_DIR/requirements.txt"
+    # 走 pip 时取 requirements.txt
+    if [ "$OFFLINE_ATTEMPTED" != "1" ]; then
+        if _zip_list "$PANEL_ZIP" 2>/dev/null | grep -q "requirements.txt"; then
+            _extract_zip "$PANEL_ZIP" "$TEMP_DIR" >/dev/null 2>&1 || true
+            [ -f "$TEMP_DIR/requirements.txt" ] && REQ_TXT_LOCAL="$TEMP_DIR/requirements.txt"
         else
-            # 从仓库 raw 拉
             REQ_RAW_URL="https://raw.githubusercontent.com/${GITHUB_REPO}/${GITHUB_BRANCH}/requirements.txt"
             if _download "$REQ_RAW_URL" "$TEMP_DIR/requirements.txt"; then
                 REQ_TXT_LOCAL="$TEMP_DIR/requirements.txt"
             fi
         fi
+    fi
 
-        if [ -n "$REQ_TXT_LOCAL" ] && [ -f "$REQ_TXT_LOCAL" ]; then
-            hr
-            echo -e "${BOLD}将通过 pip 在线安装以下依赖：${NC}"
-            hr
-            cat "$REQ_TXT_LOCAL"
-            hr
-            read -r -p "是否安装以上依赖？[Y/n] " _dep_ans
-        else
-            warn "无法获取 requirements.txt，跳过依赖安装"
-            _dep_ans="n"
-        fi
+    if [ -n "$REQ_TXT_LOCAL" ] && [ -f "$REQ_TXT_LOCAL" ]; then
+        hr
+        echo -e "${BOLD}需要的依赖：${NC}"
+        hr
+        cat "$REQ_TXT_LOCAL"
+        hr
+        read -r -p "是否安装以上依赖？[Y/n] " _dep_ans
+    else
+        warn "无法获取 requirements.txt，跳过依赖安装"
+        _dep_ans="n"
     fi
 
     case "$_dep_ans" in
         n|N|no|NO)
-            SKIP_DEPS=1
-            warn "已跳过依赖安装，请稍后手动完成"
+            warn "已跳过依赖安装"
+            ;;
+        *)
+            info "创建虚拟环境：$INSTALL_DIR/venv"
+            if ! "$PYTHON_BIN" -m venv "$INSTALL_DIR/venv"; then
+                err "venv 创建失败（可能缺 ensurepip，请检查发行版 python3-venv 包）"
+            else
+                VENV_PY="$INSTALL_DIR/venv/bin/python3"
+                [ -x "$VENV_PY" ] || VENV_PY="$INSTALL_DIR/venv/bin/python"
+                if [ -x "$VENV_PY" ]; then
+                    "$VENV_PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
+                    INSTALL_OK=0
+
+                    if [ "$OFFLINE_ATTEMPTED" = "1" ]; then
+                        info "离线安装依赖..."
+                        if "$VENV_PY" -m pip install \
+                                --no-index --find-links="$WHEELS_DIR" \
+                                -r "$REQ_TXT_LOCAL"; then
+                            INSTALL_OK=1
+                            ok "离线依赖安装成功"
+                        else
+                            warn "离线安装失败，改用 pip 在线"
+                        fi
+                    fi
+
+                    if [ "$INSTALL_OK" = "0" ] && [ -n "$REQ_TXT_LOCAL" ]; then
+                        info "pip 在线安装依赖..."
+                        if "$VENV_PY" -m pip install -r "$REQ_TXT_LOCAL"; then
+                            INSTALL_OK=1
+                            ok "pip 在线安装成功"
+                        else
+                            warn "pip 在线安装失败"
+                        fi
+                    fi
+
+                    if [ "$INSTALL_OK" = "1" ]; then
+                        DEPS_READY=1
+                    else
+                        warn "依赖安装失败，请手动完成"
+                        if [ "$OFFLINE_ATTEMPTED" = "1" ]; then
+                            mkdir -p "$INSTALL_DIR/wheels"
+                            _extract_zip "$OFFLINE_ZIP" "$INSTALL_DIR/wheels" >/dev/null 2>&1 || true
+                            find "$INSTALL_DIR/wheels" -mindepth 2 -name "*.whl" -exec mv -t "$INSTALL_DIR/wheels" {} + 2>/dev/null || true
+                            cp "$REQ_TXT_LOCAL" "$INSTALL_DIR/wheels/requirements.txt" 2>/dev/null || true
+                        fi
+                    fi
+                fi
+            fi
             ;;
     esac
-
-    # ---------- 执行安装 ----------
-    if [ "$SKIP_DEPS" = "0" ]; then
-        info "创建虚拟环境：$INSTALL_DIR/venv"
-        if ! "$PYTHON_BIN" -m venv "$INSTALL_DIR/venv"; then
-            err "venv 创建失败"
-            SKIP_DEPS=1
-        fi
-    fi
-
-    if [ "$SKIP_DEPS" = "0" ]; then
-        VENV_PY="$INSTALL_DIR/venv/bin/python3"
-        [ -x "$VENV_PY" ] || VENV_PY="$INSTALL_DIR/venv/bin/python"
-        if [ ! -x "$VENV_PY" ]; then
-            err "venv 中无 Python 可执行文件"
-        else
-            "$VENV_PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
-
-            INSTALL_OK=0
-
-            # 方案 A：离线
-            if [ "$OFFLINE_ATTEMPTED" = "1" ]; then
-                info "使用离线包安装依赖..."
-                if "$VENV_PY" -m pip install \
-                        --no-index --find-links="$WHEELS_DIR" \
-                        -r "$REQ_TXT_LOCAL"; then
-                    INSTALL_OK=1
-                    ok "离线依赖安装成功"
-                else
-                    warn "离线依赖安装失败，改用 pip 在线安装"
-                fi
-            fi
-
-            # 方案 B：pip 在线
-            if [ "$INSTALL_OK" = "0" ] && [ -n "$REQ_TXT_LOCAL" ]; then
-                info "使用 pip 在线安装依赖..."
-                PIP_EXTRA=()
-                [ -n "${PIP_INDEX_URL:-}" ] && PIP_EXTRA=(-i "$PIP_INDEX_URL")
-                if "$VENV_PY" -m pip install "${PIP_EXTRA[@]}" -r "$REQ_TXT_LOCAL"; then
-                    INSTALL_OK=1
-                    ok "pip 在线安装成功"
-                else
-                    warn "pip 在线安装失败"
-                fi
-            fi
-
-            # 方案 C：解压 wheels 到 ./wheels/，让用户手动
-            if [ "$INSTALL_OK" = "0" ]; then
-                warn "依赖安装失败，将解压 wheels 到 $INSTALL_DIR/wheels/ 供手动安装"
-                if [ -n "${OFFLINE_ZIP:-}" ] && [ -f "$OFFLINE_ZIP" ]; then
-                    mkdir -p "$INSTALL_DIR/wheels"
-                    unzip -o "$OFFLINE_ZIP" -d "$INSTALL_DIR/wheels" >/dev/null 2>&1
-                    find "$INSTALL_DIR/wheels" -mindepth 2 -name "*.whl" -exec mv -t "$INSTALL_DIR/wheels" {} + 2>/dev/null || true
-                    cp "$REQ_TXT_LOCAL" "$INSTALL_DIR/wheels/requirements.txt" 2>/dev/null || true
-                    echo "  → 手动安装：$INSTALL_DIR/venv/bin/pip install --no-index --find-links=$INSTALL_DIR/wheels -r $INSTALL_DIR/wheels/requirements.txt"
-                fi
-                DEPS_READY=0
-            else
-                DEPS_READY=1
-            fi
-        fi
-    fi
 fi
-
 echo ""
 
 # ============================================
-# 8. 解压面板
+# 解压面板
 # ============================================
 info "解压面板到 $INSTALL_DIR..."
-unzip -o "$PANEL_ZIP" -d "$INSTALL_DIR" >/dev/null
+if ! _extract_zip "$PANEL_ZIP" "$INSTALL_DIR"; then
+    err "panel.zip 解压失败"
+    exit 1
+fi
 mkdir -p "$INSTALL_DIR/data"
 ok "面板解压完成"
 
-# ============================================
-# 9. 版本一致性提示（可选）
-# ============================================
-if [ -n "$TAG" ] && [ "$TAG" != "latest" ]; then
-    CODE_VER=""
-    if [ -f "$INSTALL_DIR/backend/about_config.py" ]; then
-        CODE_VER="$(grep -o 'PANEL_VERSION *= *"[^"]*"' "$INSTALL_DIR/backend/about_config.py" 2>/dev/null \
-                   | sed 's/.*"\([^"]*\)".*/\1/' || true)"
-    fi
+# 版本一致性
+if [ -n "$TAG" ] && [ "$TAG" != "latest" ] && [ -f "$INSTALL_DIR/backend/about_config.py" ]; then
+    CODE_VER="$(grep -o 'PANEL_VERSION *= *"[^"]*"' "$INSTALL_DIR/backend/about_config.py" 2>/dev/null \
+               | sed 's/.*"\([^"]*\)".*/\1/' || true)"
     if [ -n "$CODE_VER" ] && [ "v$CODE_VER" != "$TAG" ] && [ "$CODE_VER" != "$TAG" ]; then
         warn "Release 标签（$TAG）与代码 PANEL_VERSION（$CODE_VER）不一致"
     fi
 fi
 
 # ============================================
-# 10. 编辑 config.json
+# config.json
 # ============================================
 echo ""
 info "配置面板端口..."
@@ -473,15 +577,10 @@ if [ "$_media_mode" = "extra_port" ]; then
 fi
 
 CONFIG_FILE="$INSTALL_DIR/data/config.json"
-if [ -x "$INSTALL_DIR/venv/bin/python3" ]; then
-    PY_CFG="$INSTALL_DIR/venv/bin/python3"
-elif [ -x "$INSTALL_DIR/venv/bin/python" ]; then
-    PY_CFG="$INSTALL_DIR/venv/bin/python"
-elif [ -n "$PYTHON_BIN" ]; then
-    PY_CFG="$PYTHON_BIN"
-else
-    PY_CFG=""
-fi
+PY_CFG=""
+[ -x "$INSTALL_DIR/venv/bin/python3" ] && PY_CFG="$INSTALL_DIR/venv/bin/python3"
+[ -z "$PY_CFG" ] && [ -x "$INSTALL_DIR/venv/bin/python" ] && PY_CFG="$INSTALL_DIR/venv/bin/python"
+[ -z "$PY_CFG" ] && [ -n "$PYTHON_BIN" ] && PY_CFG="$PYTHON_BIN"
 
 if [ -n "$PY_CFG" ]; then
     "$PY_CFG" - "$CONFIG_FILE" "$_main_port" "$_media_mode" "$MEDIA_PORT" <<'PYEOF'
@@ -509,7 +608,7 @@ else
 fi
 
 # ============================================
-# 11. 完成
+# 完成
 # ============================================
 _INSTALL_SUCCESS=1
 echo ""
@@ -523,16 +622,17 @@ echo "媒体模式：  $_media_mode"
 [ -n "$MEDIA_PORT" ] && echo "媒体端口：  $MEDIA_PORT"
 echo ""
 
-if [ "$DEPS_READY" = "1" ] || [ -d "$INSTALL_DIR/venv" ]; then
+if [ "$DEPS_READY" = "1" ]; then
     echo "启动命令："
     echo "  cd \"$INSTALL_DIR\" && ./init.sh"
-else
-    echo "启动命令（依赖未安装）："
+elif [ "$VENV_AVAILABLE" != "1" ]; then
+    echo "启动命令："
     echo "  cd \"$INSTALL_DIR\""
-    if [ -d "$INSTALL_DIR/wheels" ]; then
-        echo "  # 先手动完成依赖安装（见上方提示）"
-    fi
-    echo "  ./init.sh"
-    warn "依赖尚未完成，请参考上方输出手动安装后再启动。"
+    echo "  # 依赖尚未安装，请手动完成后运行 ./init.sh"
+    warn "依赖未安装（venv 不可用）"
+else
+    echo "启动命令："
+    echo "  cd \"$INSTALL_DIR\" && ./init.sh"
+    warn "依赖可能未完整安装，启动前请确认"
 fi
 hr
