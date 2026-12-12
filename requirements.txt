@@ -1,0 +1,28 @@
+# --- Web 框架与服务器 ---
+fastapi
+uvicorn
+python-multipart
+
+# --- 数据验证与序列化 ---
+pydantic
+email-validator
+
+# --- 异步与网络 ---
+websockets
+httpx
+aiofiles
+
+# --- 数据库与调度 ---
+sqlalchemy
+apscheduler
+
+# --- 认证与安全 ---
+python-jose
+passlib
+
+# --- 系统信息 ---
+psutil
+
+# --- 其他工具 ---
+python-dotenv
+PyJWT
